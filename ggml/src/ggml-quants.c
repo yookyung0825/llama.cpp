@@ -33,13 +33,15 @@ static inline int best_index_int8(int n, const int8_t * val, float x) {
 }
 
 // reference implementation for deterministic creation of model files
+// float 배열을 q4_0 4bit quantization 포맷으로 변환하는 reference 구현
 void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t k) {
-    static const int qk = QK4_0;
+    static const int qk = QK4_0;    // 한 block의 element 개수
 
-    assert(k % qk == 0);
+    assert(k % qk == 0);    // k는 반드시 qk의 배수여야 함
 
-    const int nb = k / qk;
+    const int nb = k / qk;  // 전체를 nb개의 블록으로 나눠서 처리
 
+    // 각 block에서 가장 큰 element를 찾음(절대값 기준)
     for (int i = 0; i < nb; i++) {
         float amax = 0.0f; // absolute max
         float max  = 0.0f;
@@ -52,13 +54,14 @@ void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_REST
             }
         }
 
-        const float d  = max / -8;
+        const float d  = max / -8;  // scale
         const float id = d ? 1.0f/d : 0.0f;
 
         y[i].d = GGML_FP32_TO_FP16(d);
 
+        // 각 값을 4bit 정수로 양자화
         for (int j = 0; j < qk/2; ++j) {
-            const float x0 = x[i*qk + 0    + j]*id;
+            const float x0 = x[i*qk + 0    + j]*id; // scaling
             const float x1 = x[i*qk + qk/2 + j]*id;
 
             const uint8_t xi0 = MIN(15, (int8_t)(x0 + 8.5f));
@@ -195,6 +198,17 @@ void quantize_row_q5_1_ref(const float * GGML_RESTRICT x, block_q5_1 * GGML_REST
     }
 }
 
+#ifndef E8M0_MODE
+#define E8M0_MODE 1
+#endif
+
+static inline float e8m0_round_scale(float d, int mode) {
+    if (d <= 0.0f) return 0.0f;
+    float l = log2f(d);
+    float r = (mode==1) ? ceilf(l) : (mode==2) ? floorf(l) : roundf(l);
+    return exp2f(r);
+}
+
 // reference implementation for deterministic creation of model files
 void quantize_row_q8_0_ref(const float * GGML_RESTRICT x, block_q8_0 * GGML_RESTRICT y, int64_t k) {
     assert(k % QK8_0 == 0);
@@ -208,7 +222,9 @@ void quantize_row_q8_0_ref(const float * GGML_RESTRICT x, block_q8_0 * GGML_REST
             amax = MAX(amax, fabsf(v));
         }
 
-        const float d = amax / ((1 << 7) - 1);
+        // const float d = amax / ((1 << 7) - 1);
+        float d = amax / ((1 << 7) - 1);
+        d = e8m0_round_scale(d, E8M0_MODE);
         const float id = d ? 1.0f/d : 0.0f;
 
         y[i].d = GGML_FP32_TO_FP16(d);
@@ -304,20 +320,24 @@ void quantize_row_mxfp4_ref(const float * GGML_RESTRICT x, block_mxfp4 * GGML_RE
     }
 }
 
+// q4_0 포맷으로 저장된 값을 다시 float 배열로 dequantize
 void dequantize_row_q4_0(const block_q4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    static const int qk = QK4_0;
+    static const int qk = QK4_0;    // qk개의 float 복원
 
     assert(k % qk == 0);
 
     const int nb = k / qk;
 
     for (int i = 0; i < nb; i++) {
-        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const float d = GGML_FP16_TO_FP32(x[i].d);  // scale d 읽어오기
 
+        // 한 byte에서 4bit 값 2개 추출
         for (int j = 0; j < qk/2; ++j) {
+            // offset -8 복원
             const int x0 = (x[i].qs[j] & 0x0F) - 8;
             const int x1 = (x[i].qs[j] >>   4) - 8;
 
+            // scale 곱해서 float 복원
             y[i*qk + j + 0   ] = x0*d;
             y[i*qk + j + qk/2] = x1*d;
         }

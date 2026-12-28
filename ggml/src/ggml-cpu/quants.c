@@ -111,10 +111,12 @@ void quantize_row_q8_K_generic(const float * GGML_RESTRICT x, void * GGML_RESTRI
 }
 
 //===================================== Dot products =================================
-
+// q4_0, q8_0로 quantize된 벡터의 dot product(내적)를 계산하는 generic 구현
+// 완전히 dequantize해서 float로 푸는 대신, 정수 영역에서 계산 후 마지막에 scale만 곱해서 더함
 void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    const int qk = QK8_0;
-    const int nb = n / qk;
+    // n = 전체 element 수, s = 최종 dot product 결과 저장 위치, vx = q4_0 벡터, xy = q8_0 벡터
+    const int qk = QK8_0;   // block당 element 수
+    const int nb = n / qk;  // 전체 block 수
 
     assert(n % qk == 0);
     assert(nrc == 1);
@@ -130,19 +132,21 @@ void ggml_vec_dot_q4_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
     float sumf = 0;
 
     for (; ib < nb; ++ib) {
-        int sumi0 = 0;
+        int sumi0 = 0;  // 정수 누적 합계
         int sumi1 = 0;
 
         for (int j = 0; j < qk/2; ++j) {
+            // q4_0에서 4bit 값 2개 추출
             const int v0 = (x[ib].qs[j] & 0x0F) - 8;
             const int v1 = (x[ib].qs[j] >>   4) - 8;
 
+            // q8_0 정수값과 곱해서 정수 dot product 누적
             sumi0 += (v0 * y[ib].qs[j]);
             sumi1 += (v1 * y[ib].qs[j + qk/2]);
         }
 
-        int sumi = sumi0 + sumi1;
-        sumf += sumi*GGML_CPU_FP16_TO_FP32(x[ib].d)*GGML_CPU_FP16_TO_FP32(y[ib].d);
+        int sumi = sumi0 + sumi1;   // sumi = block의 정수 dot product 값
+        sumf += sumi*GGML_CPU_FP16_TO_FP32(x[ib].d)*GGML_CPU_FP16_TO_FP32(y[ib].d); // scale 곱해서 float 합으로 누적
     }
 
     *s = sumf;

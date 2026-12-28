@@ -287,6 +287,17 @@ static inline float hsum_float_4x4(const __m128 a, const __m128 b, const __m128 
 #endif // __AVX__ || __AVX2__ || __AVX512F__
 #endif // defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__SSSE3__)
 
+#ifndef E8M0_MODE
+#define E8M0_MODE 1
+#endif
+
+static inline float e8m0_round_scale(float d, int mode) {
+    if (d <= 0.0f) return 0.0f;
+    float l = log2f(d);
+    float r = (mode==1) ? ceilf(l) : (mode==2) ? floorf(l) : roundf(l);
+    return exp2f(r);
+}
+
 void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
     assert(QK8_0 == 32);
     assert(k % QK8_0 == 0);
@@ -316,9 +327,12 @@ void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
         const float maxScalar = _mm_cvtss_f32( max4 );
 
         // Quantize these floats
-        const float d = maxScalar / 127.f;
+        // const float d = maxScalar / 127.f;
+        float d = maxScalar / 127.f;
+        d = e8m0_round_scale(d, E8M0_MODE);
         y[i].d = GGML_CPU_FP32_TO_FP16(d);
-        const float id = ( maxScalar != 0.0f ) ? 127.f / maxScalar : 0.0f;
+        // const float id = ( maxScalar != 0.0f ) ? 127.f / maxScalar : 0.0f;
+        const float id = ( d != 0.0f ) ? 1.0f / d : 0.0f;
         const __m256 mul = _mm256_set1_ps( id );
 
         // Apply the multiplier
@@ -774,7 +788,64 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     int ib = 0;
     float sumf = 0;
 
-#if defined __AVX2__
+// #if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+#if 0 && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    const __m512i values512 = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*)kvalues_mxfp4));
+    const __m128i m4b_128   = _mm_set1_epi8(0x0f);
+
+    __m512 accum = _mm512_setzero_ps();
+
+    for (; ib + 1 < nb; ib += 2) {
+        // Load two blocks (32 nibbles each = 16 bytes) together as 256 bits
+        const __m128i q4bits_1 = _mm_loadu_si128((const __m128i*)x[ib + 0].qs);
+        const __m128i q4bits_2 = _mm_loadu_si128((const __m128i*)x[ib + 1].qs);
+
+        // Split low/high nibbles → 32 indices per block
+        const __m128i lo1 = _mm_and_si128(q4bits_1, m4b_128);
+        const __m128i hi1 = _mm_and_si128(_mm_srli_epi16(q4bits_1, 4), m4b_128);
+        const __m128i lo2 = _mm_and_si128(q4bits_2, m4b_128);
+        const __m128i hi2 = _mm_and_si128(_mm_srli_epi16(q4bits_2, 4), m4b_128);
+
+        // ggml q8_0 layout: qs[0..15]=low nibble pairs, qs[16..31]=high nibble pairs
+        // Block 1: [lo1(16) | hi1(16)] = 32 bytes, same for block 2 → combined into 512 bits
+        const __m256i idx1 = MM256_SET_M128I(hi1, lo1);
+        const __m256i idx2 = MM256_SET_M128I(hi2, lo2);
+        const __m512i idx  = _mm512_inserti64x4(_mm512_castsi256_si512(idx1), idx2, 1);
+
+        // FP4 LUT decode: index → int8 codebook value (512 bits at once)
+        const __m512i q4b = _mm512_shuffle_epi8(values512, idx);
+
+        // Load two q8_0 activation blocks (32 bytes each)
+        const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)y[ib + 0].qs);
+        const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)y[ib + 1].qs);
+        const __m512i q8b  = _mm512_inserti64x4(_mm512_castsi256_si512(q8_1), q8_2, 1);
+
+        // Convert signed int8 × int8 into u8 × s8 form for AVX-512
+        const __m512i ax = _mm512_abs_epi8(q4b);                    // |weight| → u8
+
+        // Apply the weight sign to the activation: lanes with weight < 0 are negated
+        const __mmask64 neg = _mm512_movepi8_mask(q4b);             // Extract the sign bit of each weight lane
+        const __m512i sy = _mm512_mask_sub_epi8(q8b, neg,           // weight < 0 → -q8b
+                                                _mm512_setzero_si512(), q8b);
+
+        // VNNI: u8×s8 multiplication + int32 accumulation in a single instruction (per-block partial sums)
+        __m512i isum = _mm512_setzero_si512();
+        isum = _mm512_dpbusd_epi32(isum, ax, sy);
+        // Lower 256 bits of isum = 8 partial sums for block 1, upper 256 bits = 8 partial sums for block 2
+
+        // Per-block scale: d = y.d(f16) * E8M0_half(x.e)
+        const float d1 = GGML_CPU_FP16_TO_FP32(y[ib + 0].d) * GGML_E8M0_TO_FP32_HALF(x[ib + 0].e);
+        const float d2 = GGML_CPU_FP16_TO_FP32(y[ib + 1].d) * GGML_E8M0_TO_FP32_HALF(x[ib + 1].e);
+
+        // Broadcast each block scale to the lower/upper 256 bits and apply FMA
+        const __m512 scale = _mm512_insertf32x8(_mm512_set1_ps(d1), _mm256_set1_ps(d2), 1);
+        accum = _mm512_fmadd_ps(scale, _mm512_cvtepi32_ps(isum), accum);
+    }
+
+    sumf = _mm512_reduce_add_ps(accum);
+
+#elif defined __AVX2__
+// #if defined __AVX2__
 
     const __m128i values128 = _mm_loadu_si128((const __m128i*)kvalues_mxfp4);
     const __m128i m4b  = _mm_set1_epi8(0x0f);

@@ -6,11 +6,73 @@
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
+#ifdef   GGML_RV_ROVER
+#include "arch/riscv/rover.h"
+#include <type_traits>
+#endif
 
 #include <cfloat>
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <stdint.h>
+#include <math.h>
+#define MAX_DIM 64
+#define MAX_POS 4096
+#define MAX_numLUT (MAX_DIM * MAX_POS)
+
+#ifndef LUT_STRIDE
+#define LUT_STRIDE 64
+#endif
+
+#define LUT_M ((MAX_POS + LUT_STRIDE - 1) / LUT_STRIDE)
+
+#define ELEMENT_TYPE_STR_A "FP16"
+#define ELEMENT_TYPE_STR_B "INT8"
+
+#ifndef ROPE_PI_F
+#define ROPE_PI_F          3.14159265358979323846f
+#endif
+
+#ifndef ROPE_HALF_PI_F
+#define ROPE_HALF_PI_F     1.57079632679489661923f
+#endif
+
+#ifndef ROPE_INV_TWO_PI_F
+#define ROPE_INV_TWO_PI_F  0.15915494309189533577f
+#endif
+
+// Split 2*pi
+#ifndef ROPE_TWO_PI_HI_F
+#define ROPE_TWO_PI_HI_F   6.28318500518798828125f
+#endif
+
+#ifndef ROPE_TWO_PI_LO_F
+#define ROPE_TWO_PI_LO_F   3.0199161255e-7f
+#endif
+
+typedef struct {
+    ggml_fp16_t cos;
+    ggml_fp16_t sin;
+} rope_entry_f16;
+
+typedef struct {
+    int8_t cos;
+    int8_t sin;
+} rope_entry_q8;
+
+static rope_entry_f16 rope_lut_A[MAX_DIM * LUT_M];
+static rope_entry_q8  rope_lut_B_q8[MAX_DIM * LUT_STRIDE];
+
+static bool rope_lut_ready = false;
+static bool rope_lut_print = false;
+
+static inline int8_t q8_sym_sat(float x) {
+    float y = x * 127.0f;
+    if (y > 127.0f)  y = 127.0f;
+    if (y < -127.0f) y = -127.0f;
+    return (int8_t)lrintf(y);
+}
 
 // ggml_compute_forward_dup
 
@@ -5520,6 +5582,156 @@ void ggml_compute_forward_clamp(
     }
 }
 
+// custom RoPE
+static void init_rope_lut(float freq_base, int n_dims) {
+    if (rope_lut_ready) return;
+
+    const int D = n_dims / 2;
+    GGML_ASSERT(D <= MAX_DIM);
+
+    const float theta_scale = powf(freq_base, -2.0f / n_dims);
+
+    float current_theta = 1.0f;
+    for (int i = 0; i < D; ++i) {
+        // Coarse Table (Table A)
+        for (int q = 0; q < LUT_M; ++q) {
+            const int   posA  = q * LUT_STRIDE;
+            const float angle = (float)posA * current_theta;
+            const int   idxA  = q * MAX_DIM + i;
+            rope_lut_A[idxA].cos = ggml_fp32_to_fp16(cosf(angle));
+            rope_lut_A[idxA].sin = ggml_fp32_to_fp16(sinf(angle));
+        }
+
+        // Fine Table (Table B)
+        for (int r = 0; r < LUT_STRIDE; ++r) {
+            const float angle = (float)r * current_theta;
+            const int   idxB  = r * MAX_DIM + i;
+            rope_lut_B_q8[idxB].cos = q8_sym_sat(cosf(angle));
+            rope_lut_B_q8[idxB].sin = q8_sym_sat(sinf(angle));
+        }
+        current_theta *= theta_scale;
+    }
+    rope_lut_ready = true;
+
+    if (!rope_lut_print) {
+        const size_t bytes_A = (size_t)MAX_DIM * LUT_M      * sizeof(rope_entry_f16);
+        const size_t bytes_B = (size_t)MAX_DIM * LUT_STRIDE * sizeof(rope_entry_q8);
+        rope_lut_print = true;
+    }
+}
+
+static void rope_cache_init_lut(
+    int m,            // Token position
+    int64_t ne0,      // vector size
+    float *cache,
+    float sin_sign) {
+
+    const int D = (int)(ne0 / 2);
+    GGML_ASSERT(D <= MAX_DIM);
+
+    const int q = m / LUT_STRIDE;
+    const int r = m % LUT_STRIDE;
+    const float inv127 = 1.0f / 127.0f;
+
+    for (int i = 0; i < D; ++i) {
+        const int idxA = q * MAX_DIM + i;
+        const int idxB = r * MAX_DIM + i;
+
+        // Table A 조회 및 dequantize
+        const float cA = ggml_fp16_to_fp32(rope_lut_A[idxA].cos);
+        const float sA = ggml_fp16_to_fp32(rope_lut_A[idxA].sin);
+
+        // Table B 조회 및 dequantize
+        const float cB = (float)rope_lut_B_q8[idxB].cos * inv127;
+        const float sB = (float)rope_lut_B_q8[idxB].sin * inv127;
+
+        // cos(A+B) = cA*cB - sA*sB
+        // sin(A+B) = sA*cB + cA*sB
+        const float c = fmaf(-sA, sB, cA * cB);
+        const float s = fmaf( cA, sB, sA * cB);
+
+        cache[2*i + 0] = c;
+        cache[2*i + 1] = s * sin_sign;
+    }
+}
+
+// RVV software-approximation RoPE
+static inline float rope_reduce_to_half_pi(float x, float * cos_sign) {
+    // Reduce x to approximately [-pi, pi]
+    const float kf = nearbyintf(x * ROPE_INV_TWO_PI_F);
+
+    x = fmaf(-kf, ROPE_TWO_PI_HI_F, x);
+    x = fmaf(-kf, ROPE_TWO_PI_LO_F, x);
+
+    // Map to [-pi/2, pi/2]
+    *cos_sign = 1.0f;
+
+    if (x > ROPE_HALF_PI_F) {
+        x = ROPE_PI_F - x;
+        *cos_sign = -1.0f;
+    } else if (x < -ROPE_HALF_PI_F) {
+        x = -ROPE_PI_F - x;
+        *cos_sign = -1.0f;
+    }
+    return x;
+}
+
+static inline void rope_polynomial(float angle, float * sin_out, float * cos_out) {
+    float cos_sign;
+    const float x = rope_reduce_to_half_pi(angle, &cos_sign);
+    const float z = x * x;
+
+    // sin(x) ~= x + x^3*S1 + x^5*S2 + ... + x^13*S6
+    float sp =  1.5896910e-10f;
+    sp = fmaf(sp, z, -2.5050760e-08f);
+    sp = fmaf(sp, z,  2.7557314e-06f);
+    sp = fmaf(sp, z, -1.9841270e-04f);
+    sp = fmaf(sp, z,  8.3333333e-03f);
+    sp = fmaf(sp, z, -1.6666667e-01f);
+
+    const float s = fmaf(x * z, sp, x);
+
+    // cos(x) ~= 1 + x^2*C1 + x^4*C2 + ... + x^14*C7
+    float cp = -1.1359648e-11f;
+    cp = fmaf(cp, z,  2.0875723e-09f);
+    cp = fmaf(cp, z, -2.7557314e-07f);
+    cp = fmaf(cp, z,  2.4801587e-05f);
+    cp = fmaf(cp, z, -1.3888889e-03f);
+    cp = fmaf(cp, z,  4.1666667e-02f);
+    cp = fmaf(cp, z, -5.0000000e-01f);
+
+    const float c = cos_sign * fmaf(cp, z, 1.0f);
+
+    *sin_out = s;
+    *cos_out = c;
+}
+
+static void rope_cache_init_approx(
+    int m,
+    int64_t ne0,
+    float freq_scale,
+    float theta_scale,
+    float * cache,
+    float sin_sign) {
+
+    const int D = (int)(ne0 / 2);
+    GGML_ASSERT(D <= MAX_DIM);
+
+    float current_theta = 1.0f;
+
+    for (int i = 0; i < D; ++i) {
+        const float angle = (float)m * current_theta * freq_scale;
+
+        float s, c;
+        rope_polynomial(angle, &s, &c);
+
+        cache[2*i + 0] = c;
+        cache[2*i + 1] = s * sin_sign;
+
+        current_theta *= theta_scale;
+    }
+}
+
 // ggml_compute_forward_rope
 
 static float rope_yarn_ramp(const float low, const float high, const int i0) {
@@ -5721,6 +5933,13 @@ static void ggml_compute_forward_rope_flt(
         GGML_ASSERT(sections[0] > 0 || sections[1] > 0 || sections[2] > 0);
     }
 
+    #ifdef GGML_RV_ROVER
+        const bool use_rover = std::is_same<T, float>::value &&
+            rover_supported(mode, n_dims, freq_base, freq_scale, ext_factor, attn_factor, src2 != NULL, forward);
+    #else
+        const bool use_rover = false;
+    #endif
+
     if (is_vision) {
         GGML_ASSERT(n_dims == ne0/2);
     }
@@ -5743,10 +5962,43 @@ static void ggml_compute_forward_rope_flt(
         for (int64_t i2 = 0; i2 < ne2; i2++) { // seq-len
 
             float * cache = (float *) params->wdata + (ne0 + CACHE_LINE_SIZE_F32)*ith;
-            if (!mrope_used) {
-                const int64_t p = pos[i2];
-                ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+            const bool row_rover = use_rover && pos[i2] >= 0 && pos[i2] < 4096;
+            // if (!mrope_used) {
+            //     const int64_t p = pos[i2];
+            //     ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+            // }
+            if (row_rover) {
+
             }
+            else if (!mrope_used) {
+                const int64_t p = pos[i2];
+                
+                if (!rope_lut_ready) init_rope_lut(freq_base, n_dims);
+                const int D = n_dims / 2;
+                const int q = p / LUT_STRIDE;
+                const int r = p % LUT_STRIDE;
+                const float inv127 = 1.0f / 127.0f;
+
+                for (int i = 0; i < D; ++i) {
+                    const int idxA = q * MAX_DIM + i;
+                    const int idxB = r * MAX_DIM + i;
+
+                    const float cA = ggml_fp16_to_fp32(rope_lut_A[idxA].cos);
+                    const float sA = ggml_fp16_to_fp32(rope_lut_A[idxA].sin);
+                    const float cB = (float)rope_lut_B_q8[idxB].cos * inv127;
+                    const float sB = (float)rope_lut_B_q8[idxB].sin * inv127;
+
+                    const float c = fmaf(-sA, sB, cA * cB);
+                    const float s = fmaf( cA, sB, sA * cB);
+
+                    cache[2*i + 0]   = c;
+                    cache[2*i + 1] = s * sin_sign;
+                }
+            }
+            // if (!mrope_used) {
+            //     const int64_t p = pos[i2];
+            //     rope_cache_init_approx((int)p, n_dims, freq_scale, theta_scale, cache, sin_sign);
+            // }
             else {
                 const int64_t p_t = pos[i2];
                 const int64_t p_h = pos[i2 + ne2];
@@ -5764,6 +6016,11 @@ static void ggml_compute_forward_rope_flt(
                 T * src = (T *)((char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01);
                 T * dst_data  = (T *)((char *)  dst->data + i3*nb3  + i2*nb2  + i1*nb1);
 
+#ifdef GGML_RV_ROVER
+                if (row_rover) {
+                    rover_rope_f32((const float *) src, (float *) dst_data, n_dims, pos[i2]);
+                } else
+#endif
                 switch (mode) {
                     case GGML_ROPE_TYPE_NORMAL:
                         rotate_pairs<T>(n_dims, 1, cache, src, dst_data, 1);
@@ -5779,7 +6036,7 @@ static void ggml_compute_forward_rope_flt(
                     default:
                         GGML_ABORT("rope type not supported");
                 }
-
+                // #endif
                 if (!is_vision) {
                     // fill the remain channels with data from src tensor
                     for (int64_t i0 = n_dims; i0 < ne0; i0 += 2) {

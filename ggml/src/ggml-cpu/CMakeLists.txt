@@ -444,6 +444,14 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
             ggml-cpu/arch/riscv/quants.c
             ggml-cpu/arch/riscv/repack.cpp
             )
+        if (GGML_RV_ROVER)
+            if (NOT GGML_RVV)
+                message(FATAL_ERROR "GGML_RV_ROVER requires GGML_RVV")
+            endif()
+            message(STATUS "RoVER vfrope.fvx enabled")
+            list(APPEND GGML_CPU_SOURCES ggml-cpu/arch/riscv/rover.c ggml-cpu/arch/riscv/rover.h)
+            target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_RV_ROVER)
+        endif()
         if (GGML_CPU_RISCV64_SPACEMIT)
             target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_CPU_RISCV64_SPACEMIT ${RISCV64_SPACEMIT_IME_SPEC})
             list(APPEND GGML_CPU_SOURCES

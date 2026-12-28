@@ -14,7 +14,7 @@
 #include <stdexcept>
 
 //
-// llama_context
+// llama_context: graph를 실행할 runtime 환경 준비
 //
 
 llama_context::llama_context(
@@ -30,7 +30,7 @@ llama_context::llama_context(
     t_load_us  = model.t_load_us;
 
     const auto & hparams = model.hparams;
-
+    // 사용자 파라미터를 내부 실행 파라미터 cparams로 정리
     cparams.n_seq_max = std::max(1u, params.n_seq_max);
     if (cparams.n_seq_max > LLAMA_MAX_SEQ) {
         throw std::runtime_error("n_seq_max must be <= " + std::to_string(LLAMA_MAX_SEQ));
@@ -91,6 +91,7 @@ llama_context::llama_context(
     cparams.flash_attn = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
 
     // with causal attention, the batch size is limited by the context size
+    // batch가 context size를 넘지 않도록 n_batch 보정 적용 (kernal 안전성 보장)
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     // the batch has to be at least GGML_KQ_MASK_PAD because we will be padding the KQ_mask
@@ -101,6 +102,7 @@ llama_context::llama_context(
         LLAMA_LOG_WARN("%s: n_batch is less than GGML_KQ_MASK_PAD - increasing to %d\n", __func__, GGML_KQ_MASK_PAD);
         cparams.n_batch = GGML_KQ_MASK_PAD;
     }
+    // n_batch와 params.n_ubatch를 보고 실제 마이크로배치 크기를 정함
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
     cparams.op_offload = params.op_offload;
@@ -116,18 +118,19 @@ llama_context::llama_context(
     }
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
-    cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);
+    cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);   // context 길이를 256으로 맞춤
 
-    if (cparams.kv_unified) {
+    // unified 여부에 따른 n_ctx_seq
+    if (cparams.kv_unified) {   // true면 전체 n_ctx를 하나의 시퀀스로 봄
         cparams.n_ctx_seq = cparams.n_ctx;
-    } else {
+    } else {    // false면 n_seq_max로 나눠서 각 sequence별 context 길이(=n_ctx_seq)를 계산
         cparams.n_ctx_seq = cparams.n_ctx / cparams.n_seq_max;
         cparams.n_ctx_seq = GGML_PAD(cparams.n_ctx_seq, 256);
 
         if (cparams.n_ctx_seq == 0) {
             throw std::runtime_error("n_ctx_seq == 0");
         }
-
+        // 그래도 나눠떨어지지 않으면 다시 반올림/조정
         if (cparams.n_ctx != cparams.n_ctx_seq * cparams.n_seq_max) {
             cparams.n_ctx =  cparams.n_ctx_seq * cparams.n_seq_max;
             LLAMA_LOG_WARN("%s: n_ctx is not divisible by n_seq_max - rounding down to %u\n", __func__, cparams.n_ctx);
@@ -1466,26 +1469,28 @@ llm_graph_params llama_context::graph_params(
     };
 }
 
+// llama_context::graph_compute: 준비된 scheduler/backend 위에서 그래프를 실제 실행
 ggml_status llama_context::graph_compute(
-            ggml_cgraph * gf,
-                   bool   batched) {
+            ggml_cgraph * gf,   // 이미 만들어진 ggml forward graph
+                   bool   batched) { // true면 prompt processing(여러 토큰 한번에 처리), false면 한 token 또는 작은 단위 처리(token generation처럼)
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
-    if (backend_cpu != nullptr) {
-        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
-        auto * set_threadpool_fn = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+    if (backend_cpu != nullptr) { // CPU backend가 있으면
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));    // 그 backend의 registry를 가져오고
+        auto * set_threadpool_fn = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool"); // 이 심볼을 찾아서
         if (set_threadpool_fn) {
-            set_threadpool_fn(backend_cpu, tp);
+            set_threadpool_fn(backend_cpu, tp); // 현재 실행에 맞는 threadpool tp를 backend_cpu에 설정
         }
     }
 
     // set the number of threads for all the backends
+    // 모든 backend에 thread 수 반영
     for (const auto & set_n_threads_fn : set_n_threads_fns) {
         set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
     }
 
-    auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);  // 실행 성공/실패 상태
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
